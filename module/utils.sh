@@ -26,9 +26,17 @@ CUSTOM_ROM_NAMES="lineage|infinity|evolution|crdroid|mistos|axion|pixelos|pixele
 # names could conflict with important props (too short, etc)
 CUSTOM_ROM_PROP_PREFIXES="cm|voltage|spark|arrow|superior|elixir|ancient|awaken|derp"
 
-if [ ! -x "${NM_BIN}" ] && [ -x "${NM_BIN_UPDATE}" ]; then
-	NM_BIN="${NM_BIN_UPDATE}"
-fi
+nmfh_resolve_nm_bin() {
+	if [ -x "${NM_BIN}" ]; then
+		return 0
+	elif [ -x "${NM_BIN_UPDATE}" ]; then
+		NM_BIN="${NM_BIN_UPDATE}"
+		return 0
+	fi
+	return 1
+}
+
+nmfh_resolve_nm_bin || true
 
 nmfh_ensure_config() {
 	mkdir -p "${PERSISTENT_DIR}/fake_files"
@@ -44,7 +52,7 @@ nmfh_log() {
 }
 
 nmfh_get_nm_version() {
-	[ -x "${NM_BIN}" ] || return 1
+	nmfh_resolve_nm_bin || return 1
 	"${NM_BIN}" version 2> /dev/null | head -n 1 | tr -d '\r'
 }
 
@@ -150,10 +158,10 @@ nmfh_record_rule() {
 
 nmfh_cleanup_applied_rules() {
 	[ -f "${APPLIED_RULES_FILE}" ] || return 0
-	[ -x "${NM_BIN}" ] || {
-		: > "${APPLIED_RULES_FILE}" 2> /dev/null
-		return 0
-	}
+	if ! nmfh_resolve_nm_bin; then
+		nmfh_log "WARN: NoMount binary not available, skipped rule cleanup"
+		return 1
+	fi
 
 	removed=0
 	while IFS=' ' read -r r_mode r_uid r_excl r_vpath || [ -n "${r_mode}" ]; do
@@ -176,6 +184,7 @@ nmfh_cleanup_applied_rules() {
 	if [ "${removed}" -gt 0 ]; then
 		nmfh_log "Cleaned up ${removed} previous NMFH rule(s)"
 	fi
+	return 0
 }
 
 nmfh_hide_range() {
