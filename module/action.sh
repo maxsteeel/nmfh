@@ -13,7 +13,7 @@ else
 	ok=0
 fi
 
-nmfh_ver=$(grep "^version=" "${MODDIR}/module.prop" 2> /dev/null | cut -d'=' -f2)
+nmfh_ver=$(grep "^version=" "${MODDIR}/module.prop" 2> /dev/null | head -n 1 | cut -d'=' -f2 | tr -d '\r')
 nm_ver=$(nmfh_get_nm_version)
 
 echo "- NMFH Version: ${nmfh_ver:-unknown}"
@@ -21,8 +21,10 @@ if [ "${ok}" = "1" ] && nmfh_is_nm_supported; then
 	echo "- Status: ✅ Active"
 	echo "- NoMount version: v${nm_ver}"
   echo "- Active rules: $(nmfh_count_applied_rules)"
+elif nmfh_is_nm_supported; then
+	echo "- Status: ❌ Apply failed (NoMount v${nm_ver})"
 else
-	echo "- Status: ❌ Inactive (${nm_ver:-NoMount not loaded})"
+	echo "- Status: ❌ Inactive (${nm_ver:+v${nm_ver}, requires v22+}${nm_ver:-NoMount not loaded})"
 fi
 
 if [ "${config_paths_hiding_blacklist_mode:-1}" != "0" ]; then
