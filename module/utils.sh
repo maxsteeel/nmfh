@@ -116,11 +116,14 @@ clone_perm() {
 	busybox chcon --reference="${FROM}" "${TO}" 2> /dev/null || chcon --reference="${FROM}" "${TO}" 2> /dev/null || true
 }
 
+nmfh_fake_file_path() {
+	printf '%s/fake_files/%s' "${PERSISTENT_DIR}" "${1#/}"
+}
+
 nmfh_make_fake_file() {
 	src_path=$1
-	mkdir -p "${PERSISTENT_DIR}/fake_files"
-	safe_name=$(printf '%s' "${src_path}" | sed 's|^/||; s|/|_|g')
-	fake_file_path="${PERSISTENT_DIR}/fake_files/${safe_name}"
+	fake_file_path=$(nmfh_fake_file_path "${src_path}")
+	mkdir -p "${fake_file_path%/*}"
 	: > "${fake_file_path}"
 	clone_perm "${fake_file_path}" "${src_path}"
 	printf '%s' "${fake_file_path}"
@@ -130,9 +133,8 @@ nmfh_make_fake_file() {
 # Preserves file size and valid CIL/XML/RC syntax instead of 0-byte truncation
 nmfh_make_sanitized_file() {
 	src_path=$1
-	mkdir -p "${PERSISTENT_DIR}/fake_files"
-	safe_name=$(printf '%s' "${src_path}" | sed 's|^/||; s|/|_|g')
-	fake_file_path="${PERSISTENT_DIR}/fake_files/${safe_name}"
+	fake_file_path=$(nmfh_fake_file_path "${src_path}")
+	mkdir -p "${fake_file_path%/*}"
 	sed 's/[Ll][Ii][Nn][Ee][Aa][Gg][Ee]/android/g' "${src_path}" > "${fake_file_path}" 2> /dev/null || : > "${fake_file_path}"
 	clone_perm "${fake_file_path}" "${src_path}"
 	printf '%s' "${fake_file_path}"
