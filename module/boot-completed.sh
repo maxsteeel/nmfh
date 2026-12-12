@@ -115,6 +115,7 @@ if [ "${config_hide_lineage_strings}" = "1" ]; then
 	done
 
 	for updater_xml in \
+		"/system/etc/permissions/Updater.xml" \
 		"/system_ext/etc/permissions/Updater.xml" \
 		"/product/etc/permissions/Updater.xml"
 	do
@@ -122,10 +123,12 @@ if [ "${config_hide_lineage_strings}" = "1" ]; then
 			if [ "${config_hide_custom_rom_paths}" = "1" ] && nmfh_path_matches_custom_rom "${updater_xml}"; then
 				continue
 			fi
-			fake_file=$(nmfh_make_sanitized_file "${updater_xml}")
-			nmfh_apply_custom_rom_rule redirect "${updater_xml}" "${fake_file}"
-    fi
-  done
+			if grep -iq "lineage" "${updater_xml}" 2> /dev/null; then
+				fake_file=$(nmfh_make_sanitized_file "${updater_xml}")
+				nmfh_apply_custom_rom_rule redirect "${updater_xml}" "${fake_file}"
+			fi
+		fi
+	done
 fi
 
 if [ "${config_hide_lineage_rc}" = "1" ]; then
@@ -134,6 +137,9 @@ if [ "${config_hide_lineage_rc}" = "1" ]; then
 		find / -maxdepth 1 -type f -iname "*.rc" 2> /dev/null
 		find ${PART_ROOTS} -type f -iname "*.rc" 2> /dev/null
 	} | while IFS= read -r path; do
+		case "${path}" in
+			//*) path="/${path#//}" ;;
+		esac
 		[ -f "${path}" ] && [ ! -L "${path}" ] || continue
 		if [ "${config_hide_custom_rom_paths}" = "1" ] && nmfh_path_matches_custom_rom "${path}"; then
 			continue
