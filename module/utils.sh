@@ -255,7 +255,10 @@ NMFH_PKG_CACHE=""
 NMFH_PKG_CACHE_LOADED=0
 
 nmfh_load_pkg_cache() {
-  [ "${NMFH_PKG_CACHE_LOADED}" = "1" ] && [ -n "${NMFH_PKG_CACHE}" ] && return 0
+	if [ "${NMFH_PKG_CACHE_LOADED}" = "1" ]; then
+		[ -n "${NMFH_PKG_CACHE}" ] && return 0
+		return 1
+	fi
 
   max_wait=30
   # for webui call
