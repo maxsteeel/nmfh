@@ -153,7 +153,11 @@ nmfh_make_sanitized_file() {
 # format: <mode:range|uid|default> <uid_arg> <excl_arg_or_-> <vpath>
 nmfh_record_rule() {
 	mkdir -p "${PERSISTENT_DIR}" 2> /dev/null
-	printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" >> "${APPLIED_RULES_FILE}" 2> /dev/null
+	rule_line="$1 $2 $3 $4"
+	if [ -f "${APPLIED_RULES_FILE}" ] && grep -Fxq -- "${rule_line}" "${APPLIED_RULES_FILE}" 2> /dev/null; then
+		return 0
+	fi
+	printf '%s\n' "${rule_line}" >> "${APPLIED_RULES_FILE}" 2> /dev/null
 }
 
 nmfh_cleanup_applied_rules() {
