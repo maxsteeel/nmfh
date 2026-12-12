@@ -56,6 +56,16 @@ done
 
 ### Custom ROM hiding
 
+# pre-warm scope cache in parent shell so pipe subshells inherit it without re-running sort/awk
+if [ "${config_hide_addon_d}" = "1" ] \
+	|| [ "${config_hide_custom_rom_paths}" = "1" ] \
+	|| [ "${config_hide_custom_rom_paths_2}" = "1" ] \
+	|| [ "${config_spoof_libstagefright}" = "1" ] \
+	|| [ "${config_hide_lineage_strings}" = "1" ] \
+	|| [ "${config_hide_lineage_rc}" = "1" ]; then
+	nmfh_prepare_custom_rom_scope
+fi
+
 # Hide /system/addon.d Path
 if [ "${config_hide_addon_d}" = "1" ] && [ -e "/system/addon.d" ]; then
   nmfh_log "Hiding /system/addon.d..."

@@ -442,6 +442,18 @@ nmfh_build_scope_rules() {
 	')
 }
 
+nmfh_ensure_scope_cache() {
+	scope_key="$1|$2"
+	if [ "${scope_key}" != "${NMFH_SCOPE_CACHE_KEY}" ]; then
+		nmfh_build_scope_rules "$1" "$2"
+		NMFH_SCOPE_CACHE_KEY="${scope_key}"
+	fi
+}
+
+nmfh_prepare_custom_rom_scope() {
+	nmfh_ensure_scope_cache "${config_custom_rom_blacklist_mode:-1}" "${config_custom_rom_uids}"
+}
+
 # Apply a rule with a group's scope settings:
 #   blacklist_mode != 0 -> Blacklist mode (all user apps 10000-19999 except listed apps/UIDs)
 #   blacklist_mode == 0 -> Whitelist mode (only listed apps/UIDs)
@@ -455,11 +467,7 @@ nmfh_apply_scoped_rule() {
 
 	[ -n "${vpath}" ] || return 1
 
-	scope_key="${blacklist_mode}|${uid_list}"
-	if [ "${scope_key}" != "${NMFH_SCOPE_CACHE_KEY}" ]; then
-		nmfh_build_scope_rules "${blacklist_mode}" "${uid_list}"
-		NMFH_SCOPE_CACHE_KEY="${scope_key}"
-	fi
+	nmfh_ensure_scope_cache "${blacklist_mode}" "${uid_list}"
 
 	if [ -z "${NMFH_SCOPE_CACHE_RULES}" ]; then
 		nmfh_log "SKIP ${mode} ${vpath}: target scope is empty"
@@ -486,11 +494,11 @@ nmfh_apply_scoped_rule() {
 }
 
 nmfh_apply_paths_hiding_rule() {
-	nmfh_apply_scoped_rule "${config_paths_hiding_blacklist_mode:-${config_paths_hiding_all_user_apps:-1}}" "${config_paths_hiding_uids}" whiteout "$1"
+	nmfh_apply_scoped_rule "${config_paths_hiding_blacklist_mode:-1}" "${config_paths_hiding_uids}" whiteout "$1"
 }
 
 nmfh_apply_custom_rom_rule() {
-	nmfh_apply_scoped_rule "${config_custom_rom_blacklist_mode:-${config_custom_rom_all_user_apps:-1}}" "${config_custom_rom_uids}" "$1" "$2" "$3"
+	nmfh_apply_scoped_rule "${config_custom_rom_blacklist_mode:-1}" "${config_custom_rom_uids}" "$1" "$2" "$3"
 }
 
 # check whether any component of a path matches CUSTOM_ROM_NAMES (case-insensitive)
