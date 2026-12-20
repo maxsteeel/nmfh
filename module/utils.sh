@@ -656,15 +656,6 @@ nmfh_mountinfo_resolve_backing() {
 	return 0
 }
 
-
-nmfh_nsenter_mnt() {
-	# Run command in pid 1 mount namespace when available (global namespace).
-	if [ -r /proc/1/ns/mnt ] && command -v nsenter >/dev/null 2>&1; then
-		nsenter -t 1 -m -- "$@" 2>/dev/null && return 0
-	fi
-	"$@"
-}
-
 nmfh_is_mount_active() {
 	_mp=$1
 	_minfo="${2:-/proc/self/mountinfo}"
@@ -678,12 +669,34 @@ nmfh_is_mount_active() {
 	} END{ exit(found?0:1) }' "$_minfo" 2>/dev/null
 }
 
+nmfh_is_mount_active_anywhere() {
+	_mp=$1
+	for _f in /proc/[0-9]*/mountinfo; do
+		[ -r "$_f" ] || continue
+		nmfh_is_mount_active "$_mp" "$_f" && return 0
+	done
+	return 1
+}
+
+nmfh_umount_mountpoint_all_ns() {
+	_mp=$1
+	# pid 1 is the shared propagation source: clean it first, then sweep copies.
+	for _f in /proc/1/mountinfo /proc/[0-9]*/mountinfo; do
+		[ -r "$_f" ] || continue
+		grep -F " $_mp " "$_f" >/dev/null 2>&1 || continue
+		_pid=${_f#/proc/}
+		_pid=${_pid%/mountinfo}
+		[ -n "$_pid" ] || continue
+		nsenter -t "$_pid" -m -- umount "$_mp" 2>/dev/null \
+			|| nsenter -t "$_pid" -m -- umount -l "$_mp" 2>/dev/null || true
+	done
+	! grep -lF " $_mp " /proc/[0-9]*/mountinfo >/dev/null 2>&1
+}
+
 nmfh_convert_suspicious_mounts() {
 	_minfo="/proc/self/mountinfo"
-	[ -r "$_minfo" ] || _minfo="/proc/1/mountinfo"
-	[ -r "$_minfo" ] || { nmfh_log "WARN: mountinfo not readable, skipping suspicious mount conversion"; return 0; }
-	# Prefer pid 1 mountinfo (global namespace) when readable.
 	[ -r /proc/1/mountinfo ] && _minfo="/proc/1/mountinfo"
+	[ -r "$_minfo" ] || { nmfh_log "WARN: mountinfo not readable, skipping suspicious mount conversion"; return 0; }
 
 	_tmp="${PERSISTENT_DIR}/.suspicious_mounts.$$"
 	: > "$_tmp"
@@ -717,6 +730,11 @@ nmfh_convert_suspicious_mounts() {
 			overlay) nmfh_log "SKIP suspicious mount (overlay): ${_mp} [${_reason}]"; continue ;;
 		esac
 
+		# dedup by mountpoint.
+		if grep -Fq "$(printf '%s\t' "$_mp")" "$_tmp" 2>/dev/null; then
+			continue
+		fi
+
 		_backing=$(nmfh_mountinfo_resolve_backing "$_dev" "$_root" "$_minfo" 2>/dev/null || true)
 		if [ -z "$_backing" ]; then
 			nmfh_log "SKIP suspicious mount (no backing path): ${_mp} src=${_src} root=${_root} [${_reason}]"
@@ -737,8 +755,8 @@ nmfh_convert_suspicious_mounts() {
 	while IFS=$(printf '\t') read -r _mp _backing _reason || [ -n "$_mp" ]; do
 		[ -n "$_mp" ] || continue
 
-		# only apply if mount is currently active
-		if ! nmfh_is_mount_active "$_mp" "$_minfo"; then
+		# only apply if mount is currently active somewhere
+		if ! nmfh_is_mount_active_anywhere "$_mp"; then
 			continue
 		fi
 
@@ -746,7 +764,7 @@ nmfh_convert_suspicious_mounts() {
 
 		# self-bind: unmount is enough to remove the suspicious mount entry; no content replacement needed.
 		if [ "$_backing" = "__SELF__" ]; then
-			if nmfh_nsenter_mnt umount "$_mp" 2>/dev/null || nmfh_nsenter_mnt umount -l "$_mp" 2>/dev/null; then
+			if nmfh_umount_mountpoint_all_ns "$_mp"; then
 				nmfh_log "ok (unmounted suspicious self-bind): ${_mp} [${_reason}]"
 			else
 				nmfh_log "FAILED unmount suspicious self-bind: ${_mp} [${_reason}]"
@@ -754,11 +772,8 @@ nmfh_convert_suspicious_mounts() {
 			continue
 		fi
 
-		# Unmount first to remove mountinfo entry. Then add redirect rule to preserve content.
-		# (Adding rule before umount can make the vpath resolve via NoMount and break umount.)
-		if nmfh_nsenter_mnt umount "$_mp" 2>/dev/null || nmfh_nsenter_mnt umount -l "$_mp" 2>/dev/null; then
-			:
-		else
+		# Unmount in every mount namespace before adding the NoMount redirect rule.
+		if ! nmfh_umount_mountpoint_all_ns "$_mp"; then
 			nmfh_log "FAILED umount suspicious mount: ${_mp} [${_reason}]"
 			continue
 		fi
