@@ -42,7 +42,18 @@ nmfh_ensure_config() {
 	mkdir -p "${PERSISTENT_DIR}/fake_files"
 	if [ ! -f "${PERSISTENT_DIR}/config.sh" ] && [ -f "${MODDIR}/config.sh" ]; then
 		cp "${MODDIR}/config.sh" "${PERSISTENT_DIR}/config.sh"
+		return 0
 	fi
+	# merge missing keys from module config (keeps user values)
+	[ -f "${PERSISTENT_DIR}/config.sh" ] || return 0
+	[ -f "${MODDIR}/config.sh" ] || return 0
+	while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+		_k=$(printf '%s' "$_k" | sed 's/^[[:space:]]*//')
+		case "$_k" in ''|'#'*) continue ;; esac
+		grep -q "^${_k}=" "${PERSISTENT_DIR}/config.sh" 2>/dev/null && continue
+		[ -s "${PERSISTENT_DIR}/config.sh" ] && [ -n "$(tail -c 1 "${PERSISTENT_DIR}/config.sh" 2>/dev/null)" ] && printf '\n' >> "${PERSISTENT_DIR}/config.sh"
+		printf '%s=%s\n' "$_k" "$_v" >> "${PERSISTENT_DIR}/config.sh"
+	done < "${MODDIR}/config.sh"
 }
 
 nmfh_log() {
@@ -554,6 +565,222 @@ nmfh_find_custom_rom() {
 	set -- "$@" ")" -prune -print
 
 	find "$@" 2> /dev/null
+}
+
+nmfh_unescape_mount_field() {
+	# mountinfo/mounts escapes: \040(space) \011(tab) \012(nl) \134(\\)
+	printf '%s' "$1" | sed -e 's/\\040/ /g' -e 's/\\011/\t/g' -e 's/\\012/\n/g' -e 's/\\134/\\/g'
+}
+
+nmfh_mountinfo_suspicious_reason() {
+	# Args: mountpoint source root superopts fstype
+	_mp=$1
+	_src=$2
+	_root=$3
+	_opts=$4
+	_fs=$5
+	_hay=$(printf '%s\n%s\n%s\n%s' "$_mp" "$_src" "$_root" "$_opts" | tr 'A-Z' 'a-z')
+
+	case "$_hay" in
+		*/adb/*|*/adb) echo "adb-path" ; return 0 ;;
+		*magisk*) echo "magisk" ; return 0 ;;
+		*kernelsu*|*ksud*|*ksu*|*KSU*) echo "ksu" ; return 0 ;;
+		*apatch*|*apd*) echo "apatch" ; return 0 ;;
+		*zygisk*) echo "zygisk" ; return 0 ;;
+		*riru*) echo "riru" ; return 0 ;;
+	esac
+	# fstype/source direct markers
+	_fs_l=$(printf '%s' "$_fs" | tr 'A-Z' 'a-z')
+	case "$_fs_l" in
+		*magisk*|*kernelsu*|*KSU*|*apatch*|*zygisk*) echo "fs:${_fs_l}" ; return 0 ;;
+	esac
+	return 1
+}
+
+nmfh_mountinfo_should_skip() {
+	_mp=$1
+	_fs=$2
+	case "$_mp" in
+		/|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/metadata|/linkerconfig|/linkerconfig/*) return 0 ;;
+	esac
+	case "$_fs" in
+		proc|sysfs|selinuxfs|devpts|devtmpfs|tmpfs|cgroup|cgroup2|binder|functionfs|tracefs|configfs|fusectl|bpf|pstore|securityfs|rpc_pipefs|debugfs|none) return 0 ;;
+	esac
+	return 1
+}
+
+nmfh_mountinfo_resolve_backing() {
+	# Args: device root mountinfo_file
+	_dev=$1
+	_mroot=$2
+	_minfo=$3
+	# Find a mount of the same device with root "/" to reconstruct backing path.
+	# mountinfo fields: id parent major:minor root mountpoint options ... - fstype source superopts
+	_base=""
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		set -f
+		set -- $_line
+		set +f
+		# locate separator '-'
+		_i=1
+		_sep=0
+		for _tok in "$@"; do
+			if [ "$_tok" = "-" ]; then
+				_sep=$_i
+				break
+			fi
+			_i=$((_i + 1))
+		done
+		[ "$_sep" -ge 5 ] || continue
+		# fields by position (1-based): 3=maj:min 4=root 5=mp
+		eval "_fdev=\${3:-}" "_froot=\${4:-}" "_fmp=\${5:-}"
+		[ "$_fdev" = "$_dev" ] || continue
+		_froot=$(nmfh_unescape_mount_field "$_froot")
+		_fmp=$(nmfh_unescape_mount_field "$_fmp")
+		if [ "$_froot" = "/" ]; then
+			_base=$_fmp
+			break
+		fi
+	done < "$_minfo"
+
+	[ -n "$_base" ] || return 1
+	_mroot=$(nmfh_unescape_mount_field "$_mroot")
+	case "$_base" in
+		/) _backing="$_mroot" ;;
+		*) _backing="${_base}${_mroot}" ;;
+	esac
+	# normalize double slashes
+	_backing=$(printf '%s' "$_backing" | sed 's#//*#/#g')
+	[ -e "$_backing" ] || return 1
+	printf '%s' "$_backing"
+	return 0
+}
+
+
+nmfh_nsenter_mnt() {
+	# Run command in pid 1 mount namespace when available (global namespace).
+	if [ -r /proc/1/ns/mnt ] && command -v nsenter >/dev/null 2>&1; then
+		nsenter -t 1 -m -- "$@" 2>/dev/null && return 0
+	fi
+	"$@"
+}
+
+nmfh_is_mount_active() {
+	_mp=$1
+	_minfo="${2:-/proc/self/mountinfo}"
+	[ -r "$_minfo" ] || return 1
+	awk -v mp="$_mp" '{
+		sep=0; for(i=1;i<=NF;i++){ if($i=="-"){sep=i; break} }
+		if(sep<5) next;
+		m=$5;
+		gsub(/\\040/," ",m); gsub(/\\011/,"\t",m); gsub(/\\012/,"\n",m); gsub(/\\134/,"\\",m);
+		if(m==mp){ found=1; exit }
+	} END{ exit(found?0:1) }' "$_minfo" 2>/dev/null
+}
+
+nmfh_convert_suspicious_mounts() {
+	_minfo="/proc/self/mountinfo"
+	[ -r "$_minfo" ] || _minfo="/proc/1/mountinfo"
+	[ -r "$_minfo" ] || { nmfh_log "WARN: mountinfo not readable, skipping suspicious mount conversion"; return 0; }
+	# Prefer pid 1 mountinfo (global namespace) when readable.
+	[ -r /proc/1/mountinfo ] && _minfo="/proc/1/mountinfo"
+
+	_tmp="${PERSISTENT_DIR}/.suspicious_mounts.$$"
+	: > "$_tmp"
+
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		[ -n "$_line" ] || continue
+		set -f
+		set -- $_line
+		set +f
+		# locate '-' separator (optional fields exist)
+		_sep=0; _n=0
+		for _tok in "$@"; do
+			_n=$((_n + 1))
+			if [ "$_tok" = "-" ]; then _sep=$_n; break; fi
+		done
+		[ "$_sep" -ge 6 ] || continue
+		eval "_id=\${1:-}" "_parent=\${2:-}" "_dev=\${3:-}" "_root=\${4:-}" "_mp=\${5:-}" "_mopts=\${6:-}"
+		# after separator: fstype source superopts
+		eval "_fstype=\${$((_sep + 1)):-}" "_src=\${$((_sep + 2)):-}" "_sopts=\${$((_sep + 3)):-}"
+		_mp=$(nmfh_unescape_mount_field "$_mp")
+		_root=$(nmfh_unescape_mount_field "$_root")
+		_src=$(nmfh_unescape_mount_field "$_src")
+		_sopts=$(nmfh_unescape_mount_field "$_sopts")
+		_fstype=$(nmfh_unescape_mount_field "$_fstype")
+
+		nmfh_mountinfo_should_skip "$_mp" "$_fstype" && continue
+		_reason=$(nmfh_mountinfo_suspicious_reason "$_mp" "$_src" "$_root" "$_sopts" "$_fstype") || continue
+
+		# skip if fstype overlay.
+		case "$_fstype" in
+			overlay) nmfh_log "SKIP suspicious mount (overlay): ${_mp} [${_reason}]"; continue ;;
+		esac
+
+		_backing=$(nmfh_mountinfo_resolve_backing "$_dev" "$_root" "$_minfo" 2>/dev/null || true)
+		if [ -z "$_backing" ]; then
+			nmfh_log "SKIP suspicious mount (no backing path): ${_mp} src=${_src} root=${_root} [${_reason}]"
+			continue
+		fi
+
+		# self-bind (bind mount in the same path) - umount removes the suspicious mount entry; no redirect rule needed.
+		if [ "$_backing" = "$_mp" ]; then
+			printf '%s\t%s\t%s\n' "$_mp" "__SELF__" "$_reason" >> "$_tmp"
+		else
+			printf '%s\t%s\t%s\n' "$_mp" "$_backing" "$_reason" >> "$_tmp"
+		fi
+	done < "$_minfo"
+
+	# de-dup by mountpoint (keep first)
+	[ -s "$_tmp" ] || { rm -f "$_tmp"; nmfh_log "No suspicious mounts found"; return 0; }
+
+	while IFS=$(printf '\t') read -r _mp _backing _reason || [ -n "$_mp" ]; do
+		[ -n "$_mp" ] || continue
+
+		# only apply if mount is currently active
+		if ! nmfh_is_mount_active "$_mp" "$_minfo"; then
+			continue
+		fi
+
+		nmfh_log "suspicious mount: ${_mp} -> ${_backing} [${_reason}]"
+
+		# self-bind: unmount is enough to remove the suspicious mount entry; no content replacement needed.
+		if [ "$_backing" = "__SELF__" ]; then
+			if nmfh_nsenter_mnt umount "$_mp" 2>/dev/null || nmfh_nsenter_mnt umount -l "$_mp" 2>/dev/null; then
+				nmfh_log "ok (unmounted suspicious self-bind): ${_mp} [${_reason}]"
+			else
+				nmfh_log "FAILED unmount suspicious self-bind: ${_mp} [${_reason}]"
+			fi
+			continue
+		fi
+
+		# Unmount first to remove mountinfo entry. Then add redirect rule to preserve content.
+		# (Adding rule before umount can make the vpath resolve via NoMount and break umount.)
+		if nmfh_nsenter_mnt umount "$_mp" 2>/dev/null || nmfh_nsenter_mnt umount -l "$_mp" 2>/dev/null; then
+			:
+		else
+			nmfh_log "FAILED umount suspicious mount: ${_mp} [${_reason}]"
+			continue
+		fi
+
+		err=$("${NM_BIN}" rule add "$_mp" "$_backing" 2>&1)
+		_rc=$?
+		if [ $_rc -eq 0 ]; then
+			nmfh_record_rule default - - "$_mp"
+			nmfh_log "ok (converted mount): ${_mp} -> ${_backing} [${_reason}]"
+		else
+			_existing=$("${NM_BIN}" rule list --json 2>/dev/null | grep -F "\"virtual\":\"$_mp\"" | grep -F "\"real\":\"$_backing\"" | head -n 1)
+			if [ -n "$_existing" ]; then
+				nmfh_record_rule default - - "$_mp"
+				nmfh_log "ok (converted mount, rule existed): ${_mp} -> ${_backing} [${_reason}]"
+			else
+				nmfh_log "FAILED add rule after umount: ${_mp} -> ${_backing} [${_reason}]${err:+ (${err})}"
+			fi
+		fi
+	done < "$_tmp"
+
+	rm -f "$_tmp"
+	return 0
 }
 
 # Parse and apply one line from custom_whiteout.txt

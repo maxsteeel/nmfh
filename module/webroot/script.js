@@ -15,6 +15,7 @@ const DEFAULT_CONFIG = {
 	config_paths_hiding__non_standard_sdcard: '0',
 	config_paths_hiding__non_standard_sdcard_android: '0',
 	config_hide_custom_recovery: '0',
+	config_hide_suspicious_mounts: '0',
 	config_custom_rom_blacklist_mode: '1',
 	config_custom_rom_uids: '',
 	config_hide_custom_rom_paths: '0',
@@ -65,6 +66,7 @@ const TOGGLE_IDS = [
 	'rom_props',
 	'pif_props',
 	'nmfh_logs',
+	'hide_suspicious_mounts',
 ]
 
 // shared runtime state
@@ -544,9 +546,16 @@ function ruleToAppliedParts(r) {
 
 function matchesAppliedSet(appliedSet, r) {
 	const p = ruleToAppliedParts(r)
-	if (appliedSet.has(`${p.mode} ${p.uid} ${p.excl} ${p.vpath}`)) return true
+	const vpath = p.vpath
+	if (appliedSet.has(`${p.mode} ${p.uid} ${p.excl} ${vpath}`)) return true
+	// global/default rule forms
+	if ((r.uid ?? 0) === 0 && ((r.uid_end ?? 0) === 0 || (r.uid_end ?? 0) === 4294967295) && !r.deny_start) {
+		if (appliedSet.has(`default - - ${vpath}`)) return true
+		if (appliedSet.has(`range all - ${vpath}`)) return true
+		if (appliedSet.has(`uid 0 - ${vpath}`)) return true
+	}
 	if ((r.uid ?? 0) === 0 && (r.uid_end ?? 0) === 0) {
-		return appliedSet.has(`uid 0 ${p.excl} ${p.vpath}`)
+		return appliedSet.has(`uid 0 ${p.excl} ${vpath}`)
 	}
 	return false
 }
@@ -596,7 +605,7 @@ function refreshStatusAndRules(showFeedback = false) {
 							whiteoutRules = parsed.filter((r) => Boolean(r.whiteout) && matchesAppliedSet(appliedSet, r))
 							redirectRules = parsed.filter(
 								(r) =>
-									!r.whiteout && !r.virtual_dir && typeof r.real === 'string' && r.real.startsWith(`${PERSISTENT_DIR}/`),
+									!r.whiteout && !r.virtual_dir && typeof r.real === 'string' && matchesAppliedSet(appliedSet, r),
 							)
 						} else {
 							whiteoutRules = []
