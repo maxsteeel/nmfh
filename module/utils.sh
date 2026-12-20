@@ -567,130 +567,28 @@ nmfh_find_custom_rom() {
 	find "$@" 2> /dev/null
 }
 
-nmfh_unescape_mount_field() {
-	# mountinfo/mounts escapes: \040(space) \011(tab) \012(nl) \134(\\)
-	printf '%s' "$1" | sed -e 's/\\040/ /g' -e 's/\\011/\t/g' -e 's/\\012/\n/g' -e 's/\\134/\\/g'
-}
-
-nmfh_mountinfo_suspicious_reason() {
-	# Args: mountpoint source root superopts fstype
-	_mp=$1
-	_src=$2
-	_root=$3
-	_opts=$4
-	_fs=$5
-	_hay=$(printf '%s\n%s\n%s\n%s' "$_mp" "$_src" "$_root" "$_opts" | tr 'A-Z' 'a-z')
-
-	case "$_hay" in
-		*/adb/*|*/adb) echo "adb-path" ; return 0 ;;
-		*magisk*) echo "magisk" ; return 0 ;;
-		*kernelsu*|*ksud*|*ksu*|*KSU*) echo "ksu" ; return 0 ;;
-		*apatch*|*apd*) echo "apatch" ; return 0 ;;
-		*zygisk*) echo "zygisk" ; return 0 ;;
-		*riru*) echo "riru" ; return 0 ;;
-	esac
-	# fstype/source direct markers
-	_fs_l=$(printf '%s' "$_fs" | tr 'A-Z' 'a-z')
-	case "$_fs_l" in
-		*magisk*|*kernelsu*|*KSU*|*apatch*|*zygisk*) echo "fs:${_fs_l}" ; return 0 ;;
-	esac
-	return 1
-}
-
-nmfh_mountinfo_should_skip() {
-	_mp=$1
-	_fs=$2
-	case "$_mp" in
-		/|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/metadata|/linkerconfig|/linkerconfig/*) return 0 ;;
-	esac
-	case "$_fs" in
-		proc|sysfs|selinuxfs|devpts|devtmpfs|tmpfs|cgroup|cgroup2|binder|functionfs|tracefs|configfs|fusectl|bpf|pstore|securityfs|rpc_pipefs|debugfs|none) return 0 ;;
-	esac
-	return 1
-}
-
-nmfh_mountinfo_resolve_backing() {
-	# Args: device root mountinfo_file
-	_dev=$1
-	_mroot=$2
-	_minfo=$3
-	# Find a mount of the same device with root "/" to reconstruct backing path.
-	# mountinfo fields: id parent major:minor root mountpoint options ... - fstype source superopts
-	_base=""
-	while IFS= read -r _line || [ -n "$_line" ]; do
-		set -f
-		set -- $_line
-		set +f
-		# locate separator '-'
-		_i=1
-		_sep=0
-		for _tok in "$@"; do
-			if [ "$_tok" = "-" ]; then
-				_sep=$_i
-				break
-			fi
-			_i=$((_i + 1))
-		done
-		[ "$_sep" -ge 5 ] || continue
-		# fields by position (1-based): 3=maj:min 4=root 5=mp
-		eval "_fdev=\${3:-}" "_froot=\${4:-}" "_fmp=\${5:-}"
-		[ "$_fdev" = "$_dev" ] || continue
-		_froot=$(nmfh_unescape_mount_field "$_froot")
-		_fmp=$(nmfh_unescape_mount_field "$_fmp")
-		if [ "$_froot" = "/" ]; then
-			_base=$_fmp
-			break
-		fi
-	done < "$_minfo"
-
-	[ -n "$_base" ] || return 1
-	_mroot=$(nmfh_unescape_mount_field "$_mroot")
-	case "$_base" in
-		/) _backing="$_mroot" ;;
-		*) _backing="${_base}${_mroot}" ;;
-	esac
-	# normalize double slashes
-	_backing=$(printf '%s' "$_backing" | sed 's#//*#/#g')
-	[ -e "$_backing" ] || return 1
-	printf '%s' "$_backing"
-	return 0
-}
-
-nmfh_is_mount_active() {
-	_mp=$1
-	_minfo="${2:-/proc/self/mountinfo}"
-	[ -r "$_minfo" ] || return 1
-	awk -v mp="$_mp" '{
-		sep=0; for(i=1;i<=NF;i++){ if($i=="-"){sep=i; break} }
-		if(sep<5) next;
-		m=$5;
-		gsub(/\\040/," ",m); gsub(/\\011/,"\t",m); gsub(/\\012/,"\n",m); gsub(/\\134/,"\\",m);
-		if(m==mp){ found=1; exit }
-	} END{ exit(found?0:1) }' "$_minfo" 2>/dev/null
-}
-
-nmfh_is_mount_active_anywhere() {
-	_mp=$1
-	for _f in /proc/[0-9]*/mountinfo; do
-		[ -r "$_f" ] || continue
-		nmfh_is_mount_active "$_mp" "$_f" && return 0
-	done
-	return 1
-}
-
 nmfh_umount_mountpoint_all_ns() {
-	_mp=$1
-	# pid 1 is the shared propagation source: clean it first, then sweep copies.
+	_mp=$1; _seen_ns=" "; _any_ok=0
+
 	for _f in /proc/1/mountinfo /proc/[0-9]*/mountinfo; do
 		[ -r "$_f" ] || continue
 		grep -F " $_mp " "$_f" >/dev/null 2>&1 || continue
-		_pid=${_f#/proc/}
-		_pid=${_pid%/mountinfo}
+
+		_pid=${_f#/proc/}; _pid=${_pid%/mountinfo}
 		[ -n "$_pid" ] || continue
-		nsenter -t "$_pid" -m -- umount "$_mp" 2>/dev/null \
-			|| nsenter -t "$_pid" -m -- umount -l "$_mp" 2>/dev/null || true
+
+		_ns=$(readlink "/proc/${_pid}/ns/mnt" 2>/dev/null || true)
+		if [ -n "$_ns" ]; then
+			case "$_seen_ns" in *" $_ns "*) continue ;; esac
+			_seen_ns="${_seen_ns}${_ns} "
+		fi
+
+		if nsenter -t "$_pid" -m -- umount "$_mp" 2>/dev/null \
+			|| nsenter -t "$_pid" -m -- umount -l "$_mp" 2>/dev/null; then
+			_any_ok=1
+		fi
 	done
-	! grep -lF " $_mp " /proc/[0-9]*/mountinfo >/dev/null 2>&1
+	[ "$_any_ok" -eq 1 ]
 }
 
 nmfh_convert_suspicious_mounts() {
@@ -699,70 +597,109 @@ nmfh_convert_suspicious_mounts() {
 	[ -r "$_minfo" ] || { nmfh_log "WARN: mountinfo not readable, skipping suspicious mount conversion"; return 0; }
 
 	_tmp="${PERSISTENT_DIR}/.suspicious_mounts.$$"
-	: > "$_tmp"
+	_rules_cache=""
+	_rules_loaded=0
 
-	while IFS= read -r _line || [ -n "$_line" ]; do
-		[ -n "$_line" ] || continue
-		set -f
-		set -- $_line
-		set +f
-		# locate '-' separator (optional fields exist)
-		_sep=0; _n=0
-		for _tok in "$@"; do
-			_n=$((_n + 1))
-			if [ "$_tok" = "-" ]; then _sep=$_n; break; fi
-		done
-		[ "$_sep" -ge 6 ] || continue
-		eval "_id=\${1:-}" "_parent=\${2:-}" "_dev=\${3:-}" "_root=\${4:-}" "_mp=\${5:-}" "_mopts=\${6:-}"
-		# after separator: fstype source superopts
-		eval "_fstype=\${$((_sep + 1)):-}" "_src=\${$((_sep + 2)):-}" "_sopts=\${$((_sep + 3)):-}"
-		_mp=$(nmfh_unescape_mount_field "$_mp")
-		_root=$(nmfh_unescape_mount_field "$_root")
-		_src=$(nmfh_unescape_mount_field "$_src")
-		_sopts=$(nmfh_unescape_mount_field "$_sopts")
-		_fstype=$(nmfh_unescape_mount_field "$_fstype")
+	# index device roots, detect suspicious mounts, and emit candidates.
+	awk '
+	function unescape(s) {
+		gsub(/\\040/, " ", s)
+		gsub(/\\011/, "\t", s)
+		gsub(/\\012/, "\n", s)
+		gsub(/\\134/, "\\", s)
+		return s
+	}
+	function should_skip(mp, fs) {
+		if (mp == "/" || mp ~ /^\/(proc|sys|dev|linkerconfig)(\/|$)/ || mp == "/metadata") return 1
+		if (fs ~ /^(proc|sysfs|selinuxfs|devpts|devtmpfs|tmpfs|cgroup|cgroup2|binder|functionfs|tracefs|configfs|fusectl|bpf|pstore|securityfs|rpc_pipefs|debugfs|none)$/) return 1
+		return 0
+	}
+	function detect_reason(mp, src, root, opts, fs,    exist, fsl) {
+		exist = tolower(mp "\n" src "\n" root "\n" opts)
+		if (exist ~ /(\/adb\/|\/adb$)/) return "adb-path"
+		if (exist ~ /magisk/) return "magisk"
+		if (exist ~ /(kernelsu|ksud|ksu)/) return "ksu"
+		if (exist ~ /(apatch|apd)/) return "apatch"
+		if (exist ~ /zygisk/) return "zygisk"
+		if (exist ~ /riru/) return "riru"
+		fsl = tolower(fs)
+		if (fsl ~ /(magisk|kernelsu|apatch|zygisk)/) return "fs:" fsl
+		return ""
+	} {
+		sep = 0
+		for (i = 1; i <= NF; i++) {
+			if ($i == "-") { sep = i; break }
+		}
+		if (sep < 6) next
+		dev = $3
+		root = unescape($4)
+		mp = unescape($5)
+		opts = unescape($6)
+		fs = unescape($(sep + 1))
+		src = unescape($(sep + 2))
+		sopts = unescape($(sep + 3))
 
-		nmfh_mountinfo_should_skip "$_mp" "$_fstype" && continue
-		_reason=$(nmfh_mountinfo_suspicious_reason "$_mp" "$_src" "$_root" "$_sopts" "$_fstype") || continue
+		if (root == "/" && !(dev in dev_base)) dev_base[dev] = mp
+		if (should_skip(mp, fs)) next
+		reason = detect_reason(mp, src, root, opts, fs)
+		if (reason == "") next
 
-		# skip if fstype overlay.
-		case "$_fstype" in
-			overlay) nmfh_log "SKIP suspicious mount (overlay): ${_mp} [${_reason}]"; continue ;;
+		if (fs == "overlay") {
+			printf "LOG\tSKIP suspicious mount (overlay): %s [%s]\n", mp, reason
+			next
+		}
+		if (mp in seen_mp) next
+		seen_mp[mp] = 1
+
+		n_cand++
+		cand_mp[n_cand] = mp
+		cand_dev[n_cand] = dev
+		cand_root[n_cand] = root
+		cand_src[n_cand] = src
+		cand_reason[n_cand] = reason
+	} END {
+		for (k = 1; k <= n_cand; k++) {
+			mp = cand_mp[k]
+			dev = cand_dev[k]
+			root = cand_root[k]
+			reason = cand_reason[k]
+			if (!(dev in dev_base)) {
+				printf "LOG\tSKIP suspicious mount (no backing path): %s src=%s root=%s [%s]\n", mp, cand_src[k], root, reason
+				continue
+			}
+			base = dev_base[dev]
+			backing = (base == "/") ? root : (base root)
+			gsub(/\/\/+/, "/", backing)
+			if (backing == mp) {
+				printf "CAND\t%s\t__SELF__\t%s\n", mp, reason
+			} else {
+				printf "CAND\t%s\t%s\t%s\n", mp, backing, reason
+			}
+		}
+	}
+	' "$_minfo" > "$_tmp" 2>/dev/null
+
+	while IFS=$(printf '\t') read -r _kind _a _b _c || [ -n "$_kind" ]; do
+		case "$_kind" in
+			LOG)
+				nmfh_log "$_a"
+				continue
+				;;
+			CAND) ;;
+			*) continue ;;
 		esac
-
-		# dedup by mountpoint.
-		if grep -Fq "$(printf '%s\t' "$_mp")" "$_tmp" 2>/dev/null; then
-			continue
-		fi
-
-		_backing=$(nmfh_mountinfo_resolve_backing "$_dev" "$_root" "$_minfo" 2>/dev/null || true)
-		if [ -z "$_backing" ]; then
-			nmfh_log "SKIP suspicious mount (no backing path): ${_mp} src=${_src} root=${_root} [${_reason}]"
-			continue
-		fi
-
-		# self-bind (bind mount in the same path) - umount removes the suspicious mount entry; no redirect rule needed.
-		if [ "$_backing" = "$_mp" ]; then
-			printf '%s\t%s\t%s\n' "$_mp" "__SELF__" "$_reason" >> "$_tmp"
-		else
-			printf '%s\t%s\t%s\n' "$_mp" "$_backing" "$_reason" >> "$_tmp"
-		fi
-	done < "$_minfo"
-
-	# de-dup by mountpoint (keep first)
-	[ -s "$_tmp" ] || { rm -f "$_tmp"; nmfh_log "No suspicious mounts found"; return 0; }
-
-	while IFS=$(printf '\t') read -r _mp _backing _reason || [ -n "$_mp" ]; do
+		_mp=$_a
+		_backing=$_b
+		_reason=$_c
 		[ -n "$_mp" ] || continue
 
-		# only apply if mount is currently active somewhere
-		if ! nmfh_is_mount_active_anywhere "$_mp"; then
+		if [ "$_backing" != "__SELF__" ] && [ ! -e "$_backing" ]; then
+			nmfh_log "SKIP suspicious mount (no backing path): ${_mp} root=${_backing} [${_reason}]"
 			continue
 		fi
 
 		nmfh_log "suspicious mount: ${_mp} -> ${_backing} [${_reason}]"
 
-		# self-bind: unmount is enough to remove the suspicious mount entry; no content replacement needed.
 		if [ "$_backing" = "__SELF__" ]; then
 			if nmfh_umount_mountpoint_all_ns "$_mp"; then
 				nmfh_log "ok (unmounted suspicious self-bind): ${_mp} [${_reason}]"
@@ -772,7 +709,6 @@ nmfh_convert_suspicious_mounts() {
 			continue
 		fi
 
-		# Unmount in every mount namespace before adding the NoMount redirect rule.
 		if ! nmfh_umount_mountpoint_all_ns "$_mp"; then
 			nmfh_log "FAILED umount suspicious mount: ${_mp} [${_reason}]"
 			continue
@@ -784,7 +720,11 @@ nmfh_convert_suspicious_mounts() {
 			nmfh_record_rule default - - "$_mp"
 			nmfh_log "ok (converted mount): ${_mp} -> ${_backing} [${_reason}]"
 		else
-			_existing=$("${NM_BIN}" rule list --json 2>/dev/null | grep -F "\"virtual\":\"$_mp\"" | grep -F "\"real\":\"$_backing\"" | head -n 1)
+			if [ "$_rules_loaded" -eq 0 ]; then
+				_rules_cache=$("${NM_BIN}" rule list --json 2>/dev/null || true)
+				_rules_loaded=1
+			fi
+			_existing=$(printf '%s' "$_rules_cache" | grep -F "\"virtual\":\"$_mp\"" | grep -F "\"real\":\"$_backing\"" | head -n 1)
 			if [ -n "$_existing" ]; then
 				nmfh_record_rule default - - "$_mp"
 				nmfh_log "ok (converted mount, rule existed): ${_mp} -> ${_backing} [${_reason}]"
@@ -797,6 +737,7 @@ nmfh_convert_suspicious_mounts() {
 	rm -f "$_tmp"
 	return 0
 }
+
 
 # Parse and apply one line from custom_whiteout.txt
 # Format: <vpath> [pkg | uid | start-end | all] [!excl_pkg | !excl_uid | !start-end]
