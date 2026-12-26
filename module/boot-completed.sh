@@ -40,6 +40,8 @@ mkdir -p "${PERSISTENT_DIR}/fake_files"
 if [ "${config_hide_suspicious_mounts}" = "1" ]; then
 	nmfh_log "Scanning for suspicious mounts..."
 	nmfh_convert_suspicious_mounts
+else
+	nmfh_revert_converted_mounts
 fi
 
 # Preload package->UID cache once if any scope uses package names
