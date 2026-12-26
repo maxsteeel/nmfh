@@ -567,24 +567,69 @@ nmfh_find_custom_rom() {
 	find "$@" 2> /dev/null
 }
 
+nmfh_escape_mountinfo() {
+	case "$1" in
+		*\\* | *' '* | *'	'*)
+			printf '%s\n' "$1" | sed -e 's/\\/\\134/g' -e 's/ /\\040/g' -e 's/	/\\011/g'
+			;;
+		*)
+			printf '%s' "$1"
+			;;
+	esac
+}
+
+nmfh_mountinfo_has_mp() {
+	_minfo_file=$1
+	_mp_esc=$2
+	[ -r "${_minfo_file}" ] || return 1
+	grep -F " ${_mp_esc} " "${_minfo_file}" > /dev/null 2>&1 || return 1
+	_NMFH_MP="${_mp_esc}" awk '$5 == ENVIRON["_NMFH_MP"] { found = 1; exit } END { exit !found }' "${_minfo_file}" 2> /dev/null
+}
+
+nmfh_resolve_nsenter() {
+	if command -v nsenter > /dev/null 2>&1; then
+		printf 'nsenter'
+		return 0
+	fi
+	for _bb in "$(command -v busybox 2> /dev/null || true)" /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
+		[ -n "${_bb}" ] && [ -x "${_bb}" ] || continue
+		if "${_bb}" --list 2> /dev/null | grep -qx 'nsenter'; then
+			printf '%s nsenter' "${_bb}"
+			return 0
+		fi
+	done
+	return 1
+}
+
 nmfh_umount_mountpoint_all_ns() {
-	_mp=$1; _seen_ns=" "; _any_ok=0
+	_mp=$1
+	_seen_ns=" "
+	_any_ok=0
+	_mp_esc=$(nmfh_escape_mountinfo "${_mp}")
+	_nsenter_cmd=$(nmfh_resolve_nsenter || true)
+
+	if [ -z "${_nsenter_cmd}" ]; then
+		if umount "${_mp}" 2> /dev/null || umount -l "${_mp}" 2> /dev/null; then
+			return 0
+		fi
+		return 1
+	fi
 
 	for _f in /proc/1/mountinfo /proc/[0-9]*/mountinfo; do
-		[ -r "$_f" ] || continue
-		grep -F " $_mp " "$_f" >/dev/null 2>&1 || continue
+		nmfh_mountinfo_has_mp "$_f" "${_mp_esc}" || continue
 
-		_pid=${_f#/proc/}; _pid=${_pid%/mountinfo}
+		_pid=${_f#/proc/}
+		_pid=${_pid%/mountinfo}
 		[ -n "$_pid" ] || continue
 
-		_ns=$(readlink "/proc/${_pid}/ns/mnt" 2>/dev/null || true)
+		_ns=$(readlink "/proc/${_pid}/ns/mnt" 2> /dev/null || true)
 		if [ -n "$_ns" ]; then
 			case "$_seen_ns" in *" $_ns "*) continue ;; esac
 			_seen_ns="${_seen_ns}${_ns} "
 		fi
 
-		if nsenter -t "$_pid" -m -- umount "$_mp" 2>/dev/null \
-			|| nsenter -t "$_pid" -m -- umount -l "$_mp" 2>/dev/null; then
+		if ${_nsenter_cmd} -t "$_pid" -m -- umount "$_mp" 2> /dev/null \
+			|| ${_nsenter_cmd} -t "$_pid" -m -- umount -l "$_mp" 2> /dev/null; then
 			_any_ok=1
 		fi
 	done
@@ -614,12 +659,12 @@ nmfh_convert_suspicious_mounts() {
 		if (fs ~ /^(proc|sysfs|selinuxfs|devpts|devtmpfs|tmpfs|cgroup|cgroup2|binder|functionfs|tracefs|configfs|fusectl|bpf|pstore|securityfs|rpc_pipefs|debugfs|none)$/) return 1
 		return 0
 	}
-	function detect_reason(mp, src, root, opts, fs,    exist, fsl) {
-		exist = tolower(mp "\n" src "\n" root "\n" opts)
+	function detect_reason(mp, src, root, opts, sopts, fs,    exist, fsl) {
+		exist = tolower(mp "\n" src "\n" root "\n" opts "\n" sopts)
 		if (exist ~ /(\/adb\/|\/adb$)/) return "adb-path"
 		if (exist ~ /magisk/) return "magisk"
-		if (exist ~ /(kernelsu|ksud|ksu)/) return "ksu"
-		if (exist ~ /(apatch|apd)/) return "apatch"
+		if (exist ~ /(^|[^a-z0-9])(kernelsu|ksud|ksu)([^a-z0-9]|$)/) return "ksu"
+		if (exist ~ /(^|[^a-z0-9])(apatch|apd)([^a-z0-9]|$)/) return "apatch"
 		if (exist ~ /zygisk/) return "zygisk"
 		if (exist ~ /riru/) return "riru"
 		fsl = tolower(fs)
@@ -641,7 +686,7 @@ nmfh_convert_suspicious_mounts() {
 
 		if (root == "/" && !(dev in dev_base)) dev_base[dev] = mp
 		if (should_skip(mp, fs)) next
-		reason = detect_reason(mp, src, root, opts, fs)
+		reason = detect_reason(mp, src, root, opts, sopts, fs)
 		if (reason == "") next
 
 		if (fs == "overlay") {
