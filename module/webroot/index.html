@@ -442,7 +442,23 @@
 			<div class="dialog-inner">
 				<div class="dialog-headline">Remove NMFH rules</div>
 				<div class="dialog-content">
-					This does not affect other modules' rules, you can re-apply NMFH rules any time with Action button.
+					<p class="dialog-desc">Choose which NMFH rules to remove. Other modules' rules won't be affected.</p>
+					<div class="reset-options-list">
+						<label class="app-picker-item">
+							<input type="checkbox" id="remove-opt-rules" checked />
+							<div class="app-picker-info">
+								<span class="app-picker-name">Hiding rules</span>
+								<span class="reset-option-sub">Remove applied whiteout and redirect rules (re-apply anytime)</span>
+							</div>
+						</label>
+						<label class="app-picker-item">
+							<input type="checkbox" id="remove-opt-converted" />
+							<div class="app-picker-info">
+								<span class="app-picker-name">Converted mounts</span>
+								<span class="reset-option-sub">Remove converted mount rules and restore original bind mounts</span>
+							</div>
+						</label>
+					</div>
 				</div>
 				<div class="dialog-actions">
 					<button type="button" class="m3-btn m3-btn--text ripple-host" id="remove-rules-cancel-btn">Cancel</button>
